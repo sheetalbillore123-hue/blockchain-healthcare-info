@@ -35,7 +35,7 @@ def home():
 <main><h2>Choose your portal</h2><div class="cards">
 <section class="card"><h3>Register New Hospital</h3><p>Create a new hospital account to participate in the research demonstration.</p><a class="btn" href="{{ url_for('register_hospital') }}">Register Hospital</a></section>
 <section class="card"><h3>Hospital Login</h3><p>Manage patients, upload encrypted reports and request access to shared records.</p><a class="btn" href="{{ url_for('hospital_login') }}">Hospital Login</a></section>
-<section class="card"><h3>Patient Login</h3><p>View your reports and manage hospital access requests.</p><a class="btn" href="{{ url_for('patient_login') }}">Patient Login</a><a href="{{ url_for('patient_activate') }}" style="margin-top:12px;color:#185b75">Activate patient account</a></section>
+<section class="card"><h3>Patient Login</h3><p>View your reports and manage hospital access requests.</p><a class="btn" href="{{ url_for('patient_login') }}">Sign In</a><a href="{{ url_for('patient_signup') }}" style="margin-top:12px;color:#185b75">Sign Up</a><a href="{{ url_for('patient_forgot_password') }}" style="margin-top:8px;color:#185b75">Forgot Password</a></section>
 <section class="card"><h3>Admin Login</h3><p>Manage registered hospitals.</p><a class="btn" href="{{ url_for('admin_login') }}">Admin Login</a></section></div><div class="notice"><strong>Research prototype — fictional data only.</strong> Do not upload real medical records. Portal report access uses database-based patient consent. Sepolia is a separate research demonstration.</div>
 <h2>Research tools</h2><div class="tools"><a href="{{ url_for('sepolia_demo') }}">Ethereum Sepolia Smart Contract Demo</a><a href="{{ url_for('db_test') }}">Cloud Database Status</a></div><footer>Blockchain Healthcare Research System | Demonstration only</footer></main></body></html>""")
 
@@ -294,7 +294,9 @@ main{max-width:1280px;margin:0 auto;padding:25px 30px 30px}
     <ul class="menu-list">
       <li><a class="menu-item" href="/register-patient"><span class="icon" aria-hidden="true">+</span><span class="menu-copy"><span class="menu-title">Register Patient</span><span class="menu-detail">Create a patient record and verify mobile</span></span><span class="arrow" aria-hidden="true">→</span></a></li>
       <li><a class="menu-item" href="/view-patients"><span class="icon icon-search" aria-hidden="true"></span><span class="menu-copy"><span class="menu-title">View Patients</span><span class="menu-detail">Search records and send Patient IDs</span></span><span class="arrow" aria-hidden="true">→</span></a></li>
-      <li><a class="menu-item" href="/patient-enrollment"><span class="icon icon-lock" aria-hidden="true"></span><span class="menu-copy"><span class="menu-title">Enroll Patient Login</span><span class="menu-detail">Generate a patient account activation code</span></span><span class="arrow" aria-hidden="true">→</span></a></li>
+      <li><a class="menu-item" href="/hospital-patient-signups"><span class="icon icon-list" aria-hidden="true"></span><span class="menu-copy"><span class="menu-title">Patient Signup Requests</span><span class="menu-detail">Review self-signups and share your Hospital ID</span></span><span class="arrow" aria-hidden="true">→</span></a></li>
+      <li><a class="menu-item" href="/patient-enrollment"><span class="icon icon-lock" aria-hidden="true"></span><span class="menu-copy"><span class="menu-title">Enroll Patient Login</span><span class="menu-detail">Set a patient account password at the registering hospital</span></span><span class="arrow" aria-hidden="true">→</span></a></li>
+      <li><a class="menu-item" href="/hospital-patient-recovery"><span class="icon icon-lock" aria-hidden="true"></span><span class="menu-copy"><span class="menu-title">Patient Password Recovery</span><span class="menu-detail">Request approval and issue recovery codes</span></span><span class="arrow" aria-hidden="true">→</span></a></li>
     </ul>
   </section>
   <section class="group reports" aria-labelledby="reports-title">
@@ -549,20 +551,29 @@ def twofactor_request(url, method='GET', data=None):
         return {}
 
 
-def twofactor_send_otp(mobile, config):
+def twofactor_send_otp(mobile, config, *, password_reset=False):
     key, numbers, _, transport = config
-    if not otp_enabled() or not otp_recipient_allowed(mobile,config):
+    enabled = (password_reset_config() == config and transport == 'VOICE') if password_reset else otp_enabled()
+    if not enabled or not otp_recipient_allowed(mobile,config):
         return None
     # Dedicated Voice OTP for approved demo hospitals. Existing test mode uses the
     # SMS OTP endpoint with the provider's confirmed voice fallback.
     if transport not in ('VOICE','SMS'): return None
-    parts = [key,transport,'+91'+mobile,'AUTOGEN']
+    # Account-specific 2Factor support confirmation (21 Dec 2026):
+    # direct Voice AUTOGEN requires GET and a bare 10-digit Indian mobile.
+    # Keep the existing SMS fallback number format, which support also permits.
+    recipient = mobile if transport=='VOICE' else '+91'+mobile
+    parts = [key,transport,recipient,'AUTOGEN']
     url = 'https://2factor.in/API/V1/'+'/'.join(quote(p,safe='') for p in parts)
-    # 2Factor's documented Voice send examples use POST. Do not auto-retry:
-    # a failed or timed-out response may still have initiated a chargeable call.
-    payload = twofactor_request(url,method='POST',data=b'') if transport=='VOICE' else twofactor_request(url)
+    # Never auto-retry: an ambiguous response may still have initiated a call.
+    payload = twofactor_request(url,method='GET')
     sid = payload.get('Details','')
-    if payload.get('Status') == 'Success' and isinstance(sid,str) and re.fullmatch(r'[A-Za-z0-9-]{8,128}',sid):
+    if isinstance(sid,str):
+        sid = sid.strip()
+    # Support supplied the direct Voice AUTOGEN JSON schema: Details is a UUID session ID.
+    # For password recovery accept that shape only; never confuse an OTP or message with a session ID.
+    sid_pattern = r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' if password_reset else r'[A-Za-z0-9-]{8,128}'
+    if payload.get('Status') == 'Success' and isinstance(sid,str) and re.fullmatch(sid_pattern,sid):
         return sid
     if transport=='VOICE' and payload:
         category = 'unexpected_success_payload' if payload.get('Status')=='Success' else twofactor_error_category(payload)
@@ -570,11 +581,19 @@ def twofactor_send_otp(mobile, config):
     return None
 
 
-def twofactor_verify_otp(provider_session, code, config):
+def twofactor_verify_otp(provider_session, code, config, *, password_reset=False):
     transport = config[3]
-    if not otp_enabled() or transport not in ('VOICE','SMS'):
+    enabled = (password_reset_config() == config and transport == 'VOICE') if password_reset else otp_enabled()
+    if not enabled or transport not in ('VOICE','SMS'):
         return False
-    parts = [config[0],transport,'VERIFY',provider_session,code]
+    # Support confirmed that SMS/VERIFY verifies both Voice and SMS AUTOGEN
+    # sessions. The OTP must still match the server-stored provider session.
+    sid_pattern = r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' if password_reset else r'[A-Za-z0-9-]{8,128}'
+    if not isinstance(provider_session,str) or not re.fullmatch(sid_pattern,provider_session):
+        return False
+    if not isinstance(code,str) or not re.fullmatch(r'[0-9]{4,6}',code):
+        return False
+    parts = [config[0],'SMS','VERIFY',provider_session,code]
     payload = twofactor_request('https://2factor.in/API/V1/'+'/'.join(quote(p,safe='') for p in parts))
     return payload.get('Status') == 'Success' and payload.get('Details') == 'OTP Matched'
 
@@ -807,7 +826,7 @@ def registration_success(short_id, verified, sms_status, existing=False, whatsap
     </form>
     {% endif %}
     {% if existing %}<p><a href="/patient-login">Patient Login</a> — use the existing account. If the account has not yet been enrolled, use <a href="/patient-enrollment">Enroll Patient Login</a>.</p>
-    {% else %}<p><a href="/patient-enrollment">Enroll Patient Login</a> — generate an activation code so the patient can set a password.</p>{% endif %}
+    {% else %}<p><a href="/patient-enrollment">Enroll Patient Login</a> — let the patient set their own password at the registering hospital.</p>{% endif %}
     <p><a href="/register-patient">Register or Verify Another Patient</a> | <a href="/hospital-dashboard">Hospital Dashboard</a></p>
     """,pid=short_id,verified=verified,status=sms_status,existing=existing,whatsapp_status=whatsapp_status,
         message_csrf=session.setdefault('portal_csrf',secrets.token_hex(32)))
@@ -1384,74 +1403,350 @@ def portal_csrf():
         abort(400)
     return token
 
-@app.route('/patient-enrollment', methods=['GET','POST'])
-def patient_enrollment():
-    if 'hospital_id' not in session: return redirect(url_for('hospital_login'))
+# Patient self-signup for the OTP-off, fictional-data demonstration only.
+# Public signup creates a pending request; it never claims an existing patient ID.
+with closing(report_db()) as conn, conn, conn.cursor() as cur:
+    cur.execute("""CREATE TABLE IF NOT EXISTS patient_signup_requests (
+        request_id TEXT PRIMARY KEY, hospital_id INTEGER NOT NULL REFERENCES hospitals(hospital_id),
+        patient_name TEXT, mobile_number TEXT, age INTEGER, gender TEXT, password_hash TEXT,
+        state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','approved','rejected','expired')),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW()+INTERVAL '24 hours'))""")
+    cur.execute("ALTER TABLE patient_signup_requests ADD COLUMN IF NOT EXISTS voice_reset_requested BOOLEAN NOT NULL DEFAULT FALSE")
+    cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS patient_signup_pending_phone_idx
+        ON patient_signup_requests(mobile_number) WHERE state='pending'""")
+    cur.execute("""CREATE INDEX IF NOT EXISTS patient_signup_hospital_idx
+        ON patient_signup_requests(hospital_id,created_at)""")
+
+def patient_signup_enabled():
+    return messaging_mode()=='test' and not otp_enabled()
+
+def patient_signup_expire(cur):
+    cur.execute("""UPDATE patient_signup_requests SET state='expired',patient_name=NULL,mobile_number=NULL,
+        age=NULL,gender=NULL,password_hash=NULL,voice_reset_requested=FALSE WHERE state='pending' AND expires_at<=NOW()""")
+
+@app.route('/patient-signup',methods=['GET','POST'])
+def patient_signup():
+    if 'patient_id' in session:
+        return redirect(url_for('patient_dashboard'))
+    if 'hospital_id' in session or session.get('admin'):
+        return render_template_string("""<h1>Patient Sign Up</h1><p>Open a separate browser profile or private window to register as a patient.</p>
+            <p><a href="/patient-login">Patient Sign In</a></p>"""),409
+    token=portal_csrf()
+    if not patient_signup_enabled():
+        return render_template_string("""<h1>Patient Sign Up</h1><p>Self-signup is available only for the OTP-off fictional-data demonstration.
+            Contact the registering hospital.</p><p><a href="/patient-login">Sign In</a></p>"""),503
+
+    def notice(message,status=200):
+        return render_template_string("""<h1>Patient Sign Up</h1><p>{{message}}</p>
+          <nav class="patient-auth-tabs" aria-label="Patient account">
+          <a href="/patient-login">Sign In</a><a href="/patient-signup">Sign Up</a>
+          <a href="/patient-forgot-password">Forgot Password</a></nav>""",message=message),status
+
+    if request.method=='POST':
+        name=request.form.get('patient_name','').strip()
+        mobile=request.form.get('mobile_number','').strip()
+        hospital=request.form.get('hospital_id','').strip()
+        gender=request.form.get('gender','')
+        password=request.form.get('password','')
+        confirm=request.form.get('confirm_password','')
+        try: age=int(request.form.get('age',''))
+        except ValueError: age=-1
+        # Demo signup accepts ordinary Indian mobile numbers without OTP or a
+        # manual messaging allowlist. Leading-zero fictional demo IDs stay valid.
+        # The registering hospital still confirms the participant and phone
+        # ownership in person; it does not grant OTP verification status.
+        voice_opt_in = request.form.get('voice_reset_consent')=='yes'
+        eligible_voice = voice_opt_in and password_reset_signup_allowed(mobile,hospital)
+        valid_mobile = bool(re.fullmatch(r'[06-9][0-9]{9}',mobile))
+        if (not 1<=len(name)<=200 or not valid_mobile or (voice_opt_in and not eligible_voice)
+            or not re.fullmatch(r'[1-9][0-9]{0,8}',hospital) or not 0<=age<=120
+            or gender not in ('Male','Female','Other') or not 12<=len(password)<=128
+            or password!=confirm or request.form.get('demo_consent')!='yes'):
+            return notice('Enter fictional patient details, a valid 10-digit Indian mobile number (without +91 or an extra 0) or a fictional demo number, a valid hospital ID, matching passwords of 12–128 characters, and consent. Optional Voice OTP recovery, if selected, requires a separately authorized phone.',400)
+        hid=int(hospital)
+        try:
+            with closing(report_db()) as conn,conn,conn.cursor() as cur:
+                # Serialize public queue caps and duplicate checks across web workers.
+                cur.execute('SELECT pg_advisory_xact_lock(752619147)')
+                patient_signup_expire(cur)
+                cur.execute("SELECT 1 FROM hospitals WHERE hospital_id=%s AND admin_status='Active'",(hid,))
+                if not cur.fetchone():
+                    return notice('Signup unavailable. Confirm the active research hospital ID with staff.',400)
+                cur.execute("SELECT count(*) FROM patient_signup_requests WHERE created_at>NOW()-INTERVAL '1 day'")
+                if cur.fetchone()[0]>=30:
+                    return notice('Daily research signup limit reached. Contact the hospital.',429)
+                cur.execute("SELECT count(*) FROM patient_signup_requests WHERE hospital_id=%s AND created_at>NOW()-INTERVAL '1 day'",(hid,))
+                if cur.fetchone()[0]>=10:
+                    return notice('Research hospital signup limit reached. Contact staff.',429)
+                cur.execute('SELECT 1 FROM patients WHERE mobile_number=%s',(mobile,))
+                existing=cur.fetchone()
+                cur.execute("SELECT 1 FROM patient_signup_requests WHERE mobile_number=%s AND state='pending'",(mobile,))
+                pending=cur.fetchone()
+                if existing or pending:
+                    return notice('If you have an existing account, use Sign In or contact your original hospital. For a pending signup, contact your selected hospital before trying again.',409)
+                cur.execute("""INSERT INTO patient_signup_requests(request_id,hospital_id,patient_name,mobile_number,
+                    age,gender,password_hash,voice_reset_requested) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (secrets.token_urlsafe(24),hid,name,mobile,age,gender,generate_password_hash(password),bool(eligible_voice)))
+        except psycopg2.errors.UniqueViolation:
+            return notice('This signup could not be submitted. Contact the registering hospital.',409)
+        return notice('Signup submitted. Visit your selected hospital for in-person demo identity confirmation and approval. Then sign in using your registered mobile number and chosen password. Your Patient ID will appear on your dashboard.')
+
+    return render_template_string("""<h1>Patient Sign Up</h1>
+        <nav class="patient-auth-tabs" aria-label="Patient account">
+        <a href="/patient-login">Sign In</a><a href="/patient-signup" aria-current="page">Sign Up</a>
+        <a href="/patient-forgot-password">Forgot Password</a></nav>
+        <p>Create a new fictional research account. Hospital approval is required before signing in.</p>
+        <p>Already registered at a hospital? Ask that hospital to set up your existing Patient ID instead of creating a duplicate.</p>
+        <form method="post"><input type="hidden" name="csrf" value="{{token}}">
+        <label>Patient name (fictional)<input name="patient_name" maxlength="200" required></label>
+        <label>Mobile number<input name="mobile_number" type="tel" inputmode="numeric" autocomplete="tel-national" pattern="[06-9][0-9]{9}" maxlength="10" placeholder="Enter 10 digits" required><small>Enter your own 10-digit Indian mobile number (no +91 or extra 0) or a fictional 10-digit demo number beginning with 0. No OTP is required during signup.</small></label>
+        {% if voice_on %}<label><input type="checkbox" name="voice_reset_consent" value="yes"> I want optional Voice OTP password recovery on my own authorized demo phone. I will confirm ownership in person at the selected hospital.</label>{% endif %}
+        <div class="field-pair"><label>Age<input name="age" type="number" min="0" max="120" required></label>
+        <label>Gender<select name="gender"><option>Male</option><option>Female</option><option>Other</option></select></label></div>
+        <label>Research Hospital ID<input name="hospital_id" inputmode="numeric" pattern="[1-9][0-9]{0,8}" required><small>Obtain the hospital ID from the participating hospital dashboard.</small></label>
+        <label>Password<input name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+        <label>Confirm password<input name="confirm_password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+        <label><input name="demo_consent" type="checkbox" value="yes" required> I am using fictional patient details, own any real phone entered, and consent to the selected hospital confirming this signup.</label>
+        <button>Sign Up</button></form>""",token=token,voice_on=password_reset_config() is not None)
+
+
+@app.route('/hospital-patient-signups',methods=['GET','POST'])
+def hospital_patient_signups():
+    if 'hospital_id' not in session:
+        return redirect(url_for('hospital_login'))
     token=portal_csrf()
     hid=session['hospital_id']
-    with closing(report_db()) as conn, conn, conn.cursor() as cur:
-        if request.method=='POST':
-            pid=request.form.get('patient_id','')
-            code=secrets.token_urlsafe(24)
-            cur.execute("""INSERT INTO patient_accounts(patient_id,enrollment_hash)
-                SELECT patient_id,%s FROM patients WHERE patient_id=%s AND hospital_id=%s
-                ON CONFLICT(patient_id) DO NOTHING RETURNING patient_id""",
-                (generate_password_hash(code),pid,hid))
-            if not cur.fetchone(): abort(409,'Already enrolled or unavailable')
+    def notice(message,status=400):
+        return render_template_string("""<h1>Patient Signup Requests</h1><p>{{message}}</p>
+            <p><a href="/hospital-patient-signups">Back to requests</a> | <a href="/hospital-dashboard">Dashboard</a></p>""",message=message),status
+    if request.method=='POST':
+        if not patient_signup_enabled():
+            return notice('Self-signup approvals are available only in OTP-off research demo mode.',503)
+        rid=request.form.get('request_id','')
+        action=request.form.get('action','')
+        supplied=request.form.get('hospital_password','')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{32}',rid) or action not in ('approve','reject') or not 1<=len(supplied)<=256:
+            return notice('Invalid request.')
+        if action=='approve' and request.form.get('identity_checked')!='yes':
+            return notice('Confirm the consenting fictional demo participant in person before approving.')
+        try:
+            with closing(report_db()) as conn,conn,conn.cursor() as cur:
+                cur.execute("SELECT password_hash FROM hospitals WHERE hospital_id=%s AND admin_status='Active' FOR SHARE",(hid,))
+                h=cur.fetchone()
+                if not h or not check_password_hash(h[0],supplied):
+                    return notice('Hospital password incorrect or account inactive.',403)
+                cur.execute("""SELECT patient_name,mobile_number,age,gender,password_hash,voice_reset_requested
+                    FROM patient_signup_requests WHERE request_id=%s AND hospital_id=%s
+                    AND state='pending' AND expires_at>NOW() FOR UPDATE""",(rid,hid))
+                row=cur.fetchone()
+                if not row:
+                    return notice('Request unavailable, expired or already processed.',409)
+                name,mobile,age,gender,password_hash,voice_requested=row
+                if action=='approve':
+                    # Always create a new patient; never claim or modify an existing ID.
+                    # The patients.mobile_number unique index also protects concurrent registrations.
+                    cur.execute('SELECT 1 FROM patients WHERE mobile_number=%s',(mobile,))
+                    if cur.fetchone():
+                        return notice('This number already has a registered patient. Reject this duplicate request and use the existing account.',409)
+                    valid_mobile = bool(re.fullmatch(r'[06-9][0-9]{9}',mobile or ''))
+                    voice_allowed = voice_requested and password_reset_signup_allowed(mobile,hid)
+                    if not password_hash or not valid_mobile:
+                        return notice('Request data is invalid. Reject it and ask the participant to sign up again.',409)
+                    if voice_requested and not voice_allowed and password_reset_config() is not None:
+                        return notice('Optional recovery phone authorization has changed. Reject this request and ask the participant to sign up again without the optional recovery selection.',409)
+                    if voice_allowed and request.form.get('recovery_phone_checked')!='yes':
+                        return notice('Confirm in person that this participant submitted the signup themselves and controls the authorized recovery phone before approving.',400)
+                    pid,short_id=registration_save(cur,hid,name,age,gender,mobile,False,'Not sent — demo mode')
+                    # Attestation for recovery only, not an OTP-verified mobile and never SMS authorization.
+                    if voice_allowed:
+                        cur.execute('INSERT INTO patient_accounts(patient_id,password_hash,enrollment_hash,voice_reset_phone_tag) VALUES (%s,%s,NULL,%s)',
+                                    (pid,password_hash,password_reset_phone_tag(mobile)))
+                        ledger_append(cur,'Demo Voice Recovery Phone Confirmed','hospital',str(hid))
+                    else:
+                        cur.execute('INSERT INTO patient_accounts(patient_id,password_hash,enrollment_hash) VALUES (%s,%s,NULL)',(pid,password_hash))
+                cur.execute("""UPDATE patient_signup_requests SET state=%s,patient_name=NULL,mobile_number=NULL,
+                    age=NULL,gender=NULL,password_hash=NULL,voice_reset_requested=FALSE WHERE request_id=%s AND hospital_id=%s
+                    AND state='pending' AND expires_at>clock_timestamp() RETURNING request_id""",
+                    ('approved' if action=='approve' else 'rejected',rid,hid))
+                if not cur.fetchone():
+                    # Roll back creation if approval expired during this transaction.
+                    raise SignupExpired()
+                ledger_append(cur,'Patient Self Signup Approved' if action=='approve' else 'Patient Self Signup Rejected','hospital',str(hid))
+            if action=='approve':
+                return notice('Approved. New Patient ID: '+short_id+'. The participant can sign in using the password they chose.',200)
+            return notice('Signup request rejected.',200)
+        except SignupExpired:
+            return notice('Signup expired before approval. Ask the participant to submit again.',409)
+        except psycopg2.errors.UniqueViolation:
+            return notice('A patient with this number already exists. No existing account was changed.',409)
+    with closing(report_db()) as conn,conn,conn.cursor() as cur:
+        patient_signup_expire(cur)
+        cur.execute("""SELECT request_id,patient_name,mobile_number,age,gender,created_at,voice_reset_requested
+            FROM patient_signup_requests WHERE hospital_id=%s AND state='pending' AND expires_at>NOW()
+            ORDER BY created_at""",(hid,))
+        rows=cur.fetchall()
+    return render_template_string("""<h1>Patient Signup Requests</h1>
+        <p>Hospital ID: <strong>{{hid}}</strong>. Share this ID with consenting demo participants.</p>
+        <p>Only approve new fictional accounts after in-person confirmation. Existing patients must use their original Patient ID.</p>
+        {% if not enabled %}<p>Self-signup approvals are disabled outside OTP-off demonstration mode.</p>{% endif %}
+        {% for r in rows %}<section class="ws-card">
+        <p><strong>{{r[1]}}</strong> · Demo mobile {{r[2]}} · Age {{r[3]}} · {{r[4]}}</p>
+        {% if enabled %}<form method="post"><input type="hidden" name="csrf" value="{{token}}">
+        <input type="hidden" name="request_id" value="{{r[0]}}">
+        <label><input type="checkbox" name="identity_checked" value="yes"> I confirmed in person that the consenting participant personally submitted this signup and controls the mobile number if it is a real phone.</label>
+        {% if r[6] and voice_on %}<label><input type="checkbox" name="recovery_phone_checked" value="yes"> I independently checked that the participant controls this authorized phone, consented to recovery calls, and personally submitted this signup request.</label>{% endif %}
+        <label>Confirm hospital password<input type="password" name="hospital_password" maxlength="256" autocomplete="current-password" required></label>
+        <button name="action" value="approve">Approve Signup</button>
+        <button name="action" value="reject">Reject Signup</button></form>{% endif %}</section>
+        {% else %}<p>No pending patient signup requests.</p>{% endfor %}
+        <p><a href="/hospital-dashboard">Dashboard</a></p>""",token=token,hid=hid,rows=rows,enabled=patient_signup_enabled(),voice_on=password_reset_config() is not None)
+
+class SignupExpired(Exception):
+    pass
+
+
+@app.route('/patient-enrollment', methods=['GET','POST'])
+def patient_enrollment():
+    """Hospital-assisted initial password setup for fictional research accounts."""
+    if 'hospital_id' not in session:
+        return redirect(url_for('hospital_login'))
+    token = portal_csrf()
+    hid = session['hospital_id']
+    grant = session.get('patient_enrollment_grant')
+    if (not isinstance(grant,dict) or grant.get('hospital_id') != hid
+            or not isinstance(grant.get('patient_id'),str)
+            or not isinstance(grant.get('expires_at'),(int,float))
+            or grant['expires_at'] <= _reset_time.time()):
+        session.pop('patient_enrollment_grant',None)
+        grant = None
+
+    def error(message,status=400):
+        return render_template_string("""<h1>Set Patient Password</h1>
+            <div class="portal-error" role="alert">{{message}}</div>
+            <p><a href="/patient-enrollment">Return to patient enrollment</a></p>""",message=message),status
+
+    if request.method=='POST':
+        action = request.form.get('action','')
+        if action=='cancel':
+            session.pop('patient_enrollment_grant',None)
+            return redirect(url_for('patient_enrollment'))
+        if action=='prepare':
+            session.pop('patient_enrollment_grant',None)
+            pid = request.form.get('patient_id','').strip()
+            hospital_password = request.form.get('hospital_password','')
+            if not 1<=len(pid)<=50 or not 1<=len(hospital_password)<=256 or request.form.get('identity_checked')!='yes':
+                return error('Select a patient, verify the participant in person, and confirm the hospital password.')
+            with closing(report_db()) as conn, conn.cursor() as cur:
+                cur.execute("SELECT password_hash FROM hospitals WHERE hospital_id=%s AND admin_status='Active'",(hid,))
+                hospital=cur.fetchone()
+                if not hospital or not check_password_hash(hospital[0],hospital_password):
+                    return error('Hospital password incorrect or account inactive.',403)
+                cur.execute("""SELECT p.patient_id FROM patients p LEFT JOIN patient_accounts a
+                    ON a.patient_id=p.patient_id WHERE p.patient_id=%s AND p.hospital_id=%s
+                    AND a.password_hash IS NULL""",(pid,hid))
+                if not cur.fetchone():
+                    return error('Patient is unavailable or already has an active account.',409)
+            # Patient selection is bound to this authenticated hospital session for five minutes.
+            # No password or enrollment secret is stored in the browser session.
+            session['patient_enrollment_grant']={'hospital_id':hid,'patient_id':pid,'expires_at':_reset_time.time()+300}
+            return redirect(url_for('patient_enrollment'))
+        if action!='activate':
+            return error('Invalid enrollment request.')
+        if grant is None:
+            return error('Password setup expired. Start again at the registering hospital.',403)
+        password=request.form.get('password','')
+        confirm=request.form.get('confirm_password','')
+        if not 12<=len(password)<=128 or password!=confirm:
+            return error('Choose a password of 12–128 characters and enter it identically twice.')
+        pid=grant['patient_id']
+        with closing(report_db()) as conn, conn, conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM hospitals WHERE hospital_id=%s AND admin_status='Active' FOR SHARE",(hid,))
+            if not cur.fetchone():
+                session.pop('patient_enrollment_grant',None)
+                return error('Hospital account is inactive.',403)
+            # Atomic initial setup, including old pending enrollments. Never overwrite an active password.
+            cur.execute("""INSERT INTO patient_accounts(patient_id,password_hash,enrollment_hash)
+                SELECT patient_id,%s,NULL FROM patients WHERE patient_id=%s AND hospital_id=%s
+                ON CONFLICT(patient_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,
+                enrollment_hash=NULL WHERE patient_accounts.password_hash IS NULL RETURNING patient_id""",
+                (generate_password_hash(password),pid,hid))
+            if not cur.fetchone():
+                session.pop('patient_enrollment_grant',None)
+                return error('Patient is unavailable or already active. Use password recovery for active accounts.',409)
             cur.execute('SELECT short_id FROM patients WHERE patient_id=%s AND hospital_id=%s',(pid,hid))
-            short_id=cur.fetchone()[0]
-            return render_template_string("""<h2>One-time activation code</h2><p>Patient ID: <strong>{{pid}}</strong></p><p>{{code}}</p><p>Give privately to the fictional patient. Do not share screenshots.</p><p><a href='/patient-activate'>Activate Patient Account</a> | <a href='/hospital-dashboard'>Dashboard</a></p>""",pid=short_id,code=code)
+            patient=cur.fetchone()
+            if not patient:
+                raise RuntimeError('Patient enrollment record unavailable')
+            short_id=patient[0]
+            ledger_append(cur,'Patient Initial Password Set','hospital',str(hid))
+        session.pop('patient_enrollment_grant',None)
+        return render_template_string("""<h1>Patient Account Activated</h1>
+            <p>Patient ID: <strong>{{pid}}</strong></p>
+            <p>The patient can now sign in with their own password. No activation code is needed.</p>
+            <p>Open Patient Login in a separate browser profile to keep the hospital session separate.</p>
+            <p><a href="/patient-login">Patient Login</a> | <a href="/patient-enrollment">Enroll another patient</a> |
+            <a href="/hospital-dashboard">Hospital Dashboard</a></p>""",pid=short_id)
+
+    with closing(report_db()) as conn, conn.cursor() as cur:
         cur.execute("""SELECT p.patient_id,p.patient_name,p.short_id,
             CASE WHEN a.patient_id IS NULL THEN 'Not enrolled'
-                 WHEN a.password_hash IS NULL THEN 'Activation pending'
+                 WHEN a.password_hash IS NULL THEN 'Password setup pending'
                  ELSE 'Active' END
             FROM patients p LEFT JOIN patient_accounts a ON a.patient_id=p.patient_id
-            WHERE p.hospital_id=%s
-            ORDER BY p.created_at DESC, p.patient_id""",(hid,))
+            WHERE p.hospital_id=%s ORDER BY p.created_at DESC,p.patient_id""",(hid,))
         patients=cur.fetchall()
-    rows=[r for r in patients if r[3]=='Not enrolled']
-    enrolled=[r for r in patients if r[3]!='Not enrolled']
+    rows=[r for r in patients if r[3]!='Active']
+    active=[r for r in patients if r[3]=='Active']
+    selected=next((r for r in rows if grant and r[0]==grant['patient_id']),None)
+    if grant and selected is None:
+        session.pop('patient_enrollment_grant',None)
     return render_template_string("""
-        <h1>Enroll Patient Login</h1>
-        {% if rows %}
-        <form method=post><input type=hidden name=csrf value='{{token}}'>
-        <label>Select patient<select name=patient_id required>
-        <option value='' disabled selected>Select Patient ID</option>
-        {% for r in rows %}<option value='{{r[0]}}'>{{r[2]}} — {{r[1]}}</option>{% endfor %}
-        </select></label><button>Generate Activation Code</button></form>
-        {% else %}<p>There are no patients waiting for enrollment at this hospital.</p>{% endif %}
-        {% if enrolled %}
-        <h2>Already enrolled patients</h2>
-        <table><thead><tr><th>Patient ID</th><th>Patient name</th><th>Account status</th></tr></thead>
-        <tbody>{% for r in enrolled %}<tr><td>{{r[2]}}</td><td>{{r[1]}}</td><td>{{r[3]}}</td></tr>{% endfor %}</tbody></table>
-        <p>Activation pending: use the activation code already issued. Active: sign in using the existing account.</p>
-        <p><a href='/patient-activate'>Activate Account</a> | <a href='/patient-login'>Patient Login</a></p>
-        {% endif %}
-        <p><a href='/view-patients'>View All Registered Patients</a> | <a href='/hospital-dashboard'>Dashboard</a></p>
-        """,token=token,rows=rows,enrolled=enrolled)
+        <h1>Enroll Patient Login</h1><p>Research prototype — fictional patient details only.</p>
+        {% if selected %}
+        <h2>Set your password</h2><p>Patient ID: <strong>{{selected[2]}}</strong></p>
+        <p>The participant must enter their own password privately. Complete setup within five minutes of hospital confirmation.</p>
+        <form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{{token}}">
+        <input type="hidden" name="action" value="activate">
+        <label>New patient password<input type="password" name="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+        <label>Confirm password<input type="password" name="confirm_password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+        <button>Activate Patient Account</button></form>
+        <form method="post"><input type="hidden" name="csrf" value="{{token}}"><button name="action" value="cancel">Cancel</button></form>
+        {% elif rows %}
+        <p>Confirm the participant's identity in person at the registering hospital, then let the participant choose their own password. No activation code is issued.</p>
+        <form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{{token}}">
+        <input type="hidden" name="action" value="prepare">
+        <label>Select patient<select name="patient_id" required><option value="" disabled selected>Select Patient ID</option>
+        {% for r in rows %}<option value="{{r[0]}}">{{r[2]}} — {{r[1]}} ({{r[3]}})</option>{% endfor %}</select></label>
+        <label><input type="checkbox" name="identity_checked" value="yes" required> I have verified this consenting demonstration participant in person.</label>
+        <label>Confirm hospital password<input type="password" name="hospital_password" maxlength="256" autocomplete="current-password" required></label>
+        <button>Continue to Set Patient Password</button></form>
+        {% else %}<p>No patients are waiting for initial password setup at this hospital.</p>{% endif %}
+        {% if active %}<h2>Active patient accounts</h2>
+        <table><thead><tr><th>Patient ID</th><th>Patient name</th><th>Status</th></tr></thead>
+        <tbody>{% for r in active %}<tr><td>{{r[2]}}</td><td>{{r[1]}}</td><td>Active</td></tr>{% endfor %}</tbody></table>
+        <p>Existing active accounts cannot be changed here. Use <a href="/hospital-patient-recovery">Patient Password Recovery</a> if needed.</p>{% endif %}
+        <p><a href="/view-patients">View Registered Patients</a> | <a href="/hospital-dashboard">Dashboard</a></p>
+        """,token=token,rows=rows,active=active,selected=selected)
+
 
 @app.route('/patient-activate',methods=['GET','POST'])
 def patient_activate():
-    token=portal_csrf()
+    # Kept as an informational link for old bookmarks, not a public password-setting endpoint.
+    # Previously issued activation codes are no longer accepted.
     if request.method=='POST':
-        pid=request.form.get('patient_id','').strip().upper()
-        code=request.form.get('code','')
-        password=request.form.get('password','')
-        if not 12<=len(password)<=128: abort(400,'Password must have 12–128 characters')
-        with closing(report_db()) as conn, conn, conn.cursor() as cur:
-            cur.execute('SELECT a.enrollment_hash,a.patient_id FROM patient_accounts a JOIN patients p ON p.patient_id=a.patient_id WHERE (p.patient_id=%s OR p.short_id=%s) AND a.password_hash IS NULL FOR UPDATE OF a',(pid,pid))
-            row=cur.fetchone()
-            if not row or not row[0] or not check_password_hash(row[0],code): abort(403,'Invalid activation details')
-            cur.execute('UPDATE patient_accounts SET password_hash=%s,enrollment_hash=NULL WHERE patient_id=%s',(generate_password_hash(password),row[1]))
-        session.clear()
-        return redirect(url_for('patient_login'))
-    return render_template_string("""<h1>Activate Patient Account</h1><form method=post><input type=hidden name=csrf value='{{token}}'><label>Patient ID<input name=patient_id required></label><label>Activation code<input name=code required autocomplete=off></label><label>New password<input type=password name=password minlength=12 maxlength=128 autocomplete=new-password required><small>Use 12–128 characters.</small></label><button>Activate</button></form>""",token=token)
+        abort(405)
+    return render_template_string("""<h1>Activate Patient Account</h1>
+        <p>Visit your original registering hospital. Staff will confirm your identity and start initial password setup; you then choose your password privately. No activation code or OTP is required for this research demonstration.</p>
+        <p><a href="/patient-login">Already activated? Patient Login</a></p>""")
+
 
 # Patient password recovery: separate, short-lived challenge, no production SMS.
 import time as _reset_time
 
 with closing(report_db()) as conn, conn, conn.cursor() as cur:
     cur.execute("ALTER TABLE patient_accounts ADD COLUMN IF NOT EXISTS auth_version BIGINT NOT NULL DEFAULT 0")
+    cur.execute("ALTER TABLE patient_accounts ADD COLUMN IF NOT EXISTS voice_reset_phone_tag TEXT")
     cur.execute("""CREATE TABLE IF NOT EXISTS patient_password_reset (
         challenge_id TEXT PRIMARY KEY,
         phone_tag TEXT NOT NULL,
@@ -1472,17 +1767,38 @@ def password_reset_phone_tag(mobile):
 def password_reset_error(message='The OTP or reset request is invalid or expired. Please try again.', status=400):
     return render_template_string("""<h1>Password Recovery</h1>
         <div class="portal-error" role="alert"><p>{{message}}</p></div>
-        <p><a href="/patient-forgot-password">Request a new OTP</a> | <a href="/patient-login">Patient Login</a></p>
+        <p><a href="/patient-forgot-password">Request a new OTP</a> | <a href="/patient-hospital-recovery">Recover via Hospital</a> | <a href="/patient-login">Patient Login</a></p>
         {% if has_challenge and status==429 %}<p><a href="/patient-verify-reset-otp">Enter previously received OTP</a></p>{% endif %}""",
         message=message,has_challenge=bool(session.get('password_reset_challenge')),status=status),status
 
 
+def password_reset_hospital_ids():
+    ids={x.strip() for x in os.environ.get('VOICE_OTP_DEMO_HOSPITAL_IDS','').split(',') if x.strip()}
+    if not ids or any(not re.fullmatch(r'[1-9][0-9]{0,8}',x) for x in ids):
+        return []
+    return sorted(int(x) for x in ids)
+
+
 def password_reset_config():
-    # Public recovery deliberately remains limited to authorized test recipients.
-    try:
-        return otp_config(force_test=True)
-    except ValueError:
+    # Separate feature switch: registration OTP stays off. Public recovery only
+    # calls previously verified/confirmed, allowlisted participants of approved hospitals.
+    key=os.environ.get('TWOFACTOR_API_KEY','').strip()
+    numbers=test_mobile_numbers()
+    try: expiry=int(os.environ.get('OTP_EXPIRY_SECONDS','300'))
+    except ValueError: return None
+    if (otp_enabled() or messaging_mode()!='test' or not flag_enabled('PASSWORD_RESET_VOICE_ENABLED')
+        or not flag_enabled('VOICE_OTP_DEMO_APPROVED') or not password_reset_hospital_ids()
+        or not key or os.environ.get('SMS_PROVIDER','2factor').strip().lower()!='2factor'
+        or not 60<=expiry<=300 or not numbers
+        or any(not re.fullmatch(r'[6-9][0-9]{9}',n) for n in numbers)):
         return None
+    return key,numbers,expiry,'VOICE'
+
+
+def password_reset_signup_allowed(mobile,hid):
+    config=password_reset_config()
+    return bool(config and otp_recipient_allowed(mobile,config)
+                and str(hid) in {str(n) for n in password_reset_hospital_ids()})
 
 
 @app.route('/patient-forgot-password',methods=['GET','POST'])
@@ -1491,14 +1807,18 @@ def patient_forgot_password():
     config=password_reset_config()
     if request.method=='GET':
         return render_template_string("""<h1>Forgot Password?</h1>
+            <nav class="patient-auth-tabs" aria-label="Patient account"><a href="/patient-login">Sign In</a><a href="/patient-signup">Sign Up</a><a href="/patient-forgot-password" aria-current="page">Forgot Password</a></nav>
             {% if enabled %}
-            <p>Reset your patient account using its previously verified, authorized test mobile number.</p>
+            <p>Reset your password using the authorized demo phone previously verified or confirmed by your hospital.</p>
             <form method="post"><input type="hidden" name="csrf" value="{{token}}">
             <label>Registered mobile number<input name="mobile" type="tel" inputmode="numeric" autocomplete="tel-national" pattern="[6-9][0-9]{9}" maxlength="10" required></label>
             <label><input type="checkbox" name="otp_consent" value="yes" required> I own or am authorized to use this test number and agree to receive a voice OTP.</label>
             <button>Send Voice OTP</button></form>
-            <p>Only activated accounts with a verified test number can use this service. If you cannot receive a call, contact the registering hospital.</p>
-            {% else %}<p>Voice OTP recovery is unavailable. Contact the registering hospital.</p>{% endif %}
+            <p>Only approved demo accounts with a verified or hospital-confirmed recovery phone can use this service. Fictional numbers and unconfirmed phones must use hospital-assisted recovery.</p>
+            {% else %}<p>Reset your password through your original registering hospital.</p>{% endif %}
+            <h2>Recover via Hospital</h2>
+            <p>Visit your registering hospital to verify your identity and request an administrator-approved recovery code.</p>
+            <p><a href="/patient-hospital-recovery">Recover Password via Hospital</a></p>
             <p><a href="/patient-login">Back to Patient Login</a></p>""",token=token,enabled=config is not None)
     if config is None:
         return password_reset_error('Voice OTP recovery is currently unavailable. Contact your hospital.',503)
@@ -1527,15 +1847,17 @@ def patient_forgot_password():
                 # Existing challenge remains usable; throttling does not lock the patient account.
                 return password_reset_error('Too many reset requests. If you already received an OTP, use it; otherwise wait and try again.',429)
             cur.execute("""SELECT a.patient_id,a.auth_version FROM patient_accounts a JOIN patients p
-                ON p.patient_id=a.patient_id WHERE p.mobile_number=%s AND p.mobile_verified_at IS NOT NULL
-                AND a.password_hash IS NOT NULL""",(mobile,))
+                ON p.patient_id=a.patient_id JOIN hospitals h ON h.hospital_id=p.hospital_id
+                WHERE p.mobile_number=%s AND (p.mobile_verified_at IS NOT NULL OR a.voice_reset_phone_tag=%s)
+                AND a.password_hash IS NOT NULL AND h.admin_status='Active' AND p.hospital_id=ANY(%s)""",
+                (mobile,tag,password_reset_hospital_ids()))
             account=cur.fetchone()
             cur.execute("""UPDATE patient_password_reset SET state='superseded',provider_session=NULL,
                 patient_id=NULL,account_version=NULL WHERE phone_tag=%s AND state IN ('sending','sent','verified')""",(tag,))
             cur.execute("""INSERT INTO patient_password_reset(challenge_id,phone_tag,patient_id,account_version,expires_at)
                 VALUES (%s,%s,%s,%s,NOW()+%s*INTERVAL '1 second')""",
                 (cid,tag,account[0] if account else None,account[1] if account else None,config[2]))
-        provider_session=twofactor_send_otp(mobile,config) if account else None
+        provider_session=twofactor_send_otp(mobile,config,password_reset=True) if account else None
         with closing(report_db()) as conn, conn, conn.cursor() as cur:
             if provider_session:
                 cur.execute("""UPDATE patient_password_reset SET provider_session=%s,state='sent'
@@ -1560,7 +1882,7 @@ def patient_verify_reset_otp():
         return redirect(url_for('patient_forgot_password'))
     if request.method=='GET':
         return render_template_string("""<h1>Verify Reset OTP</h1>
-            <p>If the number is eligible, a voice call will deliver the OTP. Enter it within {{expiry}} seconds.</p>
+            <p>If the number is eligible and the provider accepts the request, you should receive a voice call. Enter the OTP within {{expiry}} seconds.</p>
             <form method="post"><input type="hidden" name="csrf" value="{{token}}">
             <label>One-time password<input name="otp" class="otp-input" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4,6}" maxlength="6" required></label>
             <button>Verify OTP</button></form>
@@ -1575,15 +1897,16 @@ def patient_verify_reset_otp():
     with closing(report_db()) as conn, conn, conn.cursor() as cur:
         cur.execute("""SELECT c.phone_tag,c.provider_session,c.attempts,p.mobile_number
             FROM patient_password_reset c JOIN patient_accounts a ON a.patient_id=c.patient_id
-            JOIN patients p ON p.patient_id=a.patient_id
+            JOIN patients p ON p.patient_id=a.patient_id JOIN hospitals h ON h.hospital_id=p.hospital_id
             WHERE c.challenge_id=%s AND c.state='sent' AND c.expires_at>NOW() AND c.attempts<3
               AND a.auth_version=c.account_version AND a.password_hash IS NOT NULL
-              AND p.mobile_verified_at IS NOT NULL FOR UPDATE OF c""",(cid,))
+              AND (p.mobile_verified_at IS NOT NULL OR a.voice_reset_phone_tag=c.phone_tag)
+              AND h.admin_status='Active' AND p.hospital_id=ANY(%s) FOR UPDATE OF c""",(cid,password_reset_hospital_ids()))
         row=cur.fetchone()
         if not row or not row[1] or row[3] not in config[1] or not hmac.compare_digest(row[0],password_reset_phone_tag(row[3])):
             return password_reset_error()
         cur.execute("UPDATE patient_password_reset SET attempts=attempts+1 WHERE challenge_id=%s",(cid,))
-        if not twofactor_verify_otp(row[1],code,config):
+        if not twofactor_verify_otp(row[1],code,config,password_reset=True):
             if row[2]+1>=3:
                 cur.execute("""UPDATE patient_password_reset SET state='failed',provider_session=NULL,
                     patient_id=NULL,account_version=NULL WHERE challenge_id=%s""",(cid,))
@@ -1618,10 +1941,11 @@ def patient_reset_password():
     with closing(report_db()) as conn, conn, conn.cursor() as cur:
         cur.execute("""SELECT c.patient_id,c.account_version,c.phone_tag,p.mobile_number
             FROM patient_password_reset c JOIN patient_accounts a ON a.patient_id=c.patient_id
-            JOIN patients p ON p.patient_id=a.patient_id
+            JOIN patients p ON p.patient_id=a.patient_id JOIN hospitals h ON h.hospital_id=p.hospital_id
             WHERE c.challenge_id=%s AND c.state='verified' AND c.expires_at>clock_timestamp()
               AND a.auth_version=c.account_version AND a.password_hash IS NOT NULL
-              AND p.mobile_verified_at IS NOT NULL FOR UPDATE OF c,a,p""",(cid,))
+              AND (p.mobile_verified_at IS NOT NULL OR a.voice_reset_phone_tag=c.phone_tag)
+              AND h.admin_status='Active' AND p.hospital_id=ANY(%s) FOR UPDATE OF c,a,p,h""",(cid,password_reset_hospital_ids()))
         row=cur.fetchone()
         if not row or row[3] not in config[1] or not hmac.compare_digest(row[2],password_reset_phone_tag(row[3])):
             return password_reset_error()
@@ -1648,6 +1972,277 @@ def patient_reset_password():
         <label>New password<input name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><small>Use 12–128 characters.</small></label>
         <label>Confirm password<input name="confirm_password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
         <button>Reset Password</button></form><p><a href="/patient-login">Cancel</a></p>""",
+        token=token,error=error),(400 if error else 200)
+
+
+# Hospital-assisted recovery is independent of SMS/Voice OTP. Explicitly scoped
+# to controlled fictional research hospitals; never enabled by default.
+with closing(report_db()) as conn, conn, conn.cursor() as cur:
+    cur.execute("""CREATE TABLE IF NOT EXISTS hospital_patient_recovery (
+        request_id TEXT PRIMARY KEY,
+        patient_id VARCHAR(50) NOT NULL REFERENCES patient_accounts(patient_id),
+        hospital_id INTEGER NOT NULL REFERENCES hospitals(hospital_id),
+        account_version BIGINT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','approved','issued','used','rejected','cancelled')),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL,
+        code_digest TEXT UNIQUE,
+        approved_at TIMESTAMPTZ,
+        used_at TIMESTAMPTZ)""")
+    cur.execute("CREATE INDEX IF NOT EXISTS hospital_recovery_patient_idx ON hospital_patient_recovery(patient_id,created_at)")
+
+
+def hospital_recovery_ids():
+    raw = {x.strip() for x in os.environ.get('HOSPITAL_RECOVERY_DEMO_HOSPITAL_IDS','').split(',') if x.strip()}
+    if not raw or not all(re.fullmatch(r'[1-9][0-9]{0,8}', x) for x in raw):
+        return []
+    return sorted(int(x) for x in raw)
+
+
+def hospital_recovery_digest(code):
+    return hmac.new(app.secret_key.encode(), ('hospital-recovery:'+code).encode(), hashlib.sha256).hexdigest()
+
+
+def recovery_page_error(message, back, status=400):
+    return render_template_string("""<h1>Password Recovery</h1><div class="portal-error" role="alert">{{message}}</div>
+        <p><a href="{{back}}">Back to password recovery</a></p>""", message=message, back=back), status
+
+
+@app.route('/hospital-patient-recovery', methods=['GET','POST'])
+def hospital_patient_recovery():
+    if 'hospital_id' not in session: return redirect(url_for('hospital_login'))
+    hid = session['hospital_id']
+    if hid not in hospital_recovery_ids():
+        return recovery_page_error('Hospital-assisted recovery is not enabled for this research hospital.', '/hospital-dashboard', 403)
+    token = portal_csrf()
+    if request.method == 'POST':
+        action = request.form.get('action','')
+        supplied = request.form.get('hospital_password','')
+        if action not in ('request','issue','cancel') or not 1 <= len(supplied) <= 256:
+            abort(400)
+        with closing(report_db()) as conn, conn, conn.cursor() as cur:
+            cur.execute("SELECT password_hash FROM hospitals WHERE hospital_id=%s AND admin_status='Active'", (hid,))
+            hospital = cur.fetchone()
+            if not hospital or not check_password_hash(hospital[0], supplied):
+                return recovery_page_error('Hospital password incorrect or account inactive.', '/hospital-patient-recovery', 403)
+            if action == 'request':
+                identity = request.form.get('patient_id','').strip().upper()[:50]
+                if request.form.get('identity_checked') != 'yes':
+                    return recovery_page_error('Verify the participant in person before requesting recovery.', '/hospital-patient-recovery')
+                cur.execute("""SELECT a.patient_id,a.auth_version
+                    FROM patient_accounts a JOIN patients p ON p.patient_id=a.patient_id
+                    WHERE (p.short_id=%s OR p.patient_id=%s) AND p.hospital_id=%s
+                    AND a.password_hash IS NOT NULL FOR UPDATE OF a""", (identity,identity,hid))
+                account = cur.fetchone()
+                if not account:
+                    return recovery_page_error('No activated patient account at this hospital matches the ID.', '/hospital-patient-recovery', 404)
+                pid, version = account
+                cur.execute("""SELECT count(*) FROM hospital_patient_recovery
+                    WHERE patient_id=%s AND created_at>NOW()-INTERVAL '1 day'""", (pid,))
+                if cur.fetchone()[0] >= 3:
+                    return recovery_page_error('Recovery request limit reached. Contact the administrator.', '/hospital-patient-recovery', 429)
+                # Serialize issuance with all password changes using the account row.
+                cur.execute("""UPDATE hospital_patient_recovery SET state='cancelled',code_digest=NULL
+                    WHERE patient_id=%s AND state IN ('pending','approved','issued')
+                    AND (expires_at<=NOW() OR account_version<>%s)""", (pid,version))
+                cur.execute("""SELECT 1 FROM hospital_patient_recovery WHERE patient_id=%s
+                    AND state IN ('pending','approved','issued') AND expires_at>NOW()""", (pid,))
+                if cur.fetchone():
+                    return recovery_page_error('An active request already exists. Review it or cancel it first.', '/hospital-patient-recovery', 409)
+                cur.execute("""INSERT INTO hospital_patient_recovery(request_id,patient_id,hospital_id,account_version,state,expires_at)
+                    VALUES (%s,%s,%s,%s,'pending',NOW()+INTERVAL '24 hours')""",
+                    (secrets.token_urlsafe(24),pid,hid,version))
+                ledger_append(cur,'Hospital Patient Recovery Requested','hospital',str(hid))
+            else:
+                rid = request.form.get('request_id','')
+                if not re.fullmatch(r'[A-Za-z0-9_-]{32}', rid): abort(400)
+                # Account lock precedes request lock consistently across recovery flows.
+                cur.execute("""SELECT a.patient_id,a.auth_version,p.short_id
+                    FROM hospital_patient_recovery r JOIN patient_accounts a ON a.patient_id=r.patient_id
+                    JOIN patients p ON p.patient_id=a.patient_id
+                    WHERE r.request_id=%s AND r.hospital_id=%s AND p.hospital_id=%s
+                    AND a.password_hash IS NOT NULL FOR UPDATE OF a""", (rid,hid,hid))
+                account = cur.fetchone()
+                if not account:
+                    return recovery_page_error('Request unavailable.', '/hospital-patient-recovery', 404)
+                pid,version,short_id=account
+                if action == 'cancel':
+                    cur.execute("""UPDATE hospital_patient_recovery SET state='cancelled',code_digest=NULL
+                        WHERE request_id=%s AND hospital_id=%s AND state IN ('pending','approved','issued')""", (rid,hid))
+                    if cur.rowcount != 1:
+                        return recovery_page_error('Request is no longer active.', '/hospital-patient-recovery', 409)
+                    ledger_append(cur,'Hospital Patient Recovery Cancelled','hospital',str(hid))
+                else:
+                    if request.form.get('identity_checked') != 'yes':
+                        return recovery_page_error('Confirm the same verified participant is present for private delivery.', '/hospital-patient-recovery')
+                    code = secrets.token_urlsafe(32)
+                    cur.execute("""UPDATE hospital_patient_recovery SET state='issued',code_digest=%s,
+                        expires_at=clock_timestamp()+INTERVAL '15 minutes'
+                        WHERE request_id=%s AND hospital_id=%s AND patient_id=%s AND account_version=%s
+                        AND state='approved' AND approved_at IS NOT NULL AND expires_at>clock_timestamp()""",
+                        (hospital_recovery_digest(code),rid,hid,pid,version))
+                    if cur.rowcount != 1:
+                        return recovery_page_error('Approval missing, expired or already used. Request a fresh approval.', '/hospital-patient-recovery',409)
+                    ledger_append(cur,'Hospital Patient Recovery Code Issued','hospital',str(hid))
+                    return render_template_string("""<h1>One-time Recovery Code</h1>
+                        <p>Patient ID: <strong>{{pid}}</strong></p><p>Valid for 15 minutes and one successful reset.</p>
+                        <label>Recovery code<input readonly value="{{code}}" autocomplete="off" style="font-family:monospace"></label>
+                        <p>Show this privately to the verified participant only. The code cannot be retrieved again.
+                        The participant must use their own browser to choose their new password.</p>
+                        <p><a href="/hospital-patient-recovery">Back to Recovery Requests</a></p>""",pid=short_id,code=code)
+        return redirect(url_for('hospital_patient_recovery'))
+    with closing(report_db()) as conn, conn.cursor() as cur:
+        cur.execute("""SELECT r.request_id,p.short_id,
+            CASE WHEN r.state IN ('pending','approved','issued') AND
+            (r.expires_at<=NOW() OR a.auth_version<>r.account_version) THEN 'Expired' ELSE r.state END
+            FROM hospital_patient_recovery r JOIN patients p ON p.patient_id=r.patient_id
+            JOIN patient_accounts a ON a.patient_id=r.patient_id
+            WHERE r.hospital_id=%s AND p.hospital_id=%s ORDER BY r.created_at DESC LIMIT 50""",(hid,hid))
+        rows=cur.fetchall()
+    return render_template_string("""<h1>Patient Password Recovery</h1>
+        <p>For fictional research accounts only. Meet the participant in person and independently match them
+        against the controlled demo enrollment record. A Patient ID or phone number alone is not identity proof.</p>
+        <section class="ws-card"><h2>Request administrator approval</h2>
+        <form method="post"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="request">
+        <label>Patient ID<input name="patient_id" maxlength="50" required></label>
+        <label><input type="checkbox" name="identity_checked" value="yes" required> I verified the demo participant in person and they requested a reset.</label>
+        <label>Confirm hospital password<input type="password" name="hospital_password" maxlength="256" autocomplete="current-password" required></label>
+        <button>Request Admin Approval</button></form></section>
+        <section class="ws-card"><h2>Recent requests</h2>
+        {% for rid,pid,state in rows %}<div class="ws-card"><p><strong>{{pid}}</strong> — {{state|title}}</p>
+        {% if state in ('pending','approved','issued') %}
+        <form method="post"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="request_id" value="{{rid}}">
+        {% if state=='approved' %}<label><input type="checkbox" name="identity_checked" value="yes"> Verified participant is present for private code delivery.</label>{% endif %}
+        <label>Confirm hospital password<input type="password" name="hospital_password" maxlength="256" autocomplete="current-password" required></label>
+        {% if state=='approved' %}<button name="action" value="issue">Generate Recovery Code</button>{% endif %}
+        <button name="action" value="cancel">Cancel Request</button></form>
+        {% endif %}</div>{% else %}<p>No recovery requests yet.</p>{% endfor %}</section>
+        <p><a href="/hospital-dashboard">Dashboard</a></p>""",token=token,rows=rows)
+
+
+@app.route('/admin-patient-recovery', methods=['GET','POST'])
+def admin_patient_recovery():
+    if session.get('admin') is not True: return redirect(url_for('admin_login'))
+    configured=os.environ.get('ADMIN_PASSWORD','')
+    if len(configured)<16: abort(503)
+    expected=hmac.new(app.secret_key.encode(),configured.encode(),hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(session.get('admin_tag',''),expected):
+        session.clear()
+        return redirect(url_for('admin_login'))
+    token=portal_csrf()
+    allowed=hospital_recovery_ids()
+    if request.method == 'POST':
+        rid=request.form.get('request_id','')
+        action=request.form.get('action','')
+        supplied=request.form.get('admin_password','')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{32}',rid) or action not in ('approve','reject'): abort(400)
+        if len(supplied)>256 or not hmac.compare_digest(supplied.encode(),configured.encode()):
+            return recovery_page_error('Administrator password incorrect.', '/admin-patient-recovery',403)
+        if action=='approve' and request.form.get('independent_check')!='yes':
+            return recovery_page_error('Independently confirm the participant and hospital request before approving.', '/admin-patient-recovery')
+        with closing(report_db()) as conn, conn, conn.cursor() as cur:
+            cur.execute("""SELECT a.patient_id,a.auth_version,r.hospital_id
+                FROM hospital_patient_recovery r JOIN patient_accounts a ON a.patient_id=r.patient_id
+                JOIN patients p ON p.patient_id=a.patient_id JOIN hospitals h ON h.hospital_id=r.hospital_id
+                WHERE r.request_id=%s AND r.hospital_id=ANY(%s::integer[]) AND p.hospital_id=r.hospital_id
+                AND h.admin_status='Active' AND a.password_hash IS NOT NULL FOR UPDATE OF a""", (rid,allowed))
+            account=cur.fetchone()
+            if not account:
+                return recovery_page_error('Request unavailable.', '/admin-patient-recovery',404)
+            pid,version,hid=account
+            if action=='approve':
+                cur.execute("""UPDATE hospital_patient_recovery SET state='approved',approved_at=clock_timestamp(),
+                    expires_at=clock_timestamp()+INTERVAL '1 hour' WHERE request_id=%s AND account_version=%s
+                    AND state='pending' AND expires_at>clock_timestamp()""",(rid,version))
+            else:
+                cur.execute("""UPDATE hospital_patient_recovery SET state='rejected',code_digest=NULL
+                    WHERE request_id=%s AND state IN ('pending','approved','issued')""",(rid,))
+            if cur.rowcount!=1:
+                return recovery_page_error('Request expired, changed or already processed.', '/admin-patient-recovery',409)
+            ledger_append(cur,'Hospital Patient Recovery '+('Approved' if action=='approve' else 'Rejected'),'admin',str(hid))
+        return redirect(url_for('admin_patient_recovery'))
+    with closing(report_db()) as conn, conn.cursor() as cur:
+        cur.execute("""SELECT r.request_id,p.short_id,h.hospital_id,h.hospital_name,
+            CASE WHEN r.state IN ('pending','approved','issued') AND
+            (r.expires_at<=NOW() OR r.account_version<>a.auth_version) THEN 'Expired' ELSE r.state END
+            FROM hospital_patient_recovery r JOIN patients p ON p.patient_id=r.patient_id
+            JOIN patient_accounts a ON a.patient_id=r.patient_id JOIN hospitals h ON h.hospital_id=r.hospital_id
+            WHERE h.hospital_id=ANY(%s::integer[]) AND p.hospital_id=h.hospital_id AND h.admin_status='Active'
+            ORDER BY r.created_at DESC LIMIT 100""",(allowed,))
+        rows=cur.fetchall()
+    return render_template_string("""<h1>Patient Recovery Approvals</h1>
+        <p>Independently verify the demo participant and the registering hospital's request before approval.
+        Never approve based solely on the ID, phone number or hospital checkbox.</p>
+        {% for rid,pid,hid,hospital,state in rows %}
+        <div class="ws-card"><h2>{{pid}} — {{state|title}}</h2><p>{{hospital}} (Hospital {{hid}})</p>
+        {% if state in ('pending','approved','issued') %}<form method="post">
+        <input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="request_id" value="{{rid}}">
+        {% if state=='pending' %}<label><input type="checkbox" name="independent_check" value="yes"> Independent verification completed.</label>{% endif %}
+        <label>Confirm admin password<input type="password" name="admin_password" maxlength="256" autocomplete="current-password" required></label>
+        {% if state=='pending' %}<button name="action" value="approve">Approve Recovery</button>{% endif %}
+        <button name="action" value="reject">Reject / Revoke</button></form>{% endif %}
+        </div>{% else %}<p>No recovery requests from enabled research hospitals.</p>{% endfor %}
+        <p><a href="/admin-dashboard">Admin Dashboard</a></p>""",rows=rows,token=token)
+
+
+@app.route('/patient-hospital-recovery', methods=['GET','POST'])
+def patient_hospital_recovery():
+    token=portal_csrf()
+    allowed=hospital_recovery_ids()
+    if not allowed:
+        return recovery_page_error('Hospital-assisted recovery is currently unavailable.', '/patient-forgot-password',503)
+    error=None
+    if request.method=='POST':
+        identity=request.form.get('patient_id','').strip().upper()[:50]
+        code=request.form.get('code','').strip()
+        password=request.form.get('password','')
+        confirm=request.form.get('confirm_password','')
+        if not 12<=len(password)<=128 or password!=confirm:
+            error='Choose a matching new password of 12–128 characters.'
+        elif not re.fullmatch(r'[A-Za-z0-9_-]{43}',code):
+            error='Invalid or expired recovery details. Contact the registering hospital.'
+        else:
+            digest=hospital_recovery_digest(code)
+            with closing(report_db()) as conn, conn, conn.cursor() as cur:
+                # Validate the high-entropy digest, owning hospital, active status, expiry
+                # and current account version. Lock account before atomic consumption.
+                cur.execute("""SELECT a.patient_id,a.auth_version,r.request_id,r.hospital_id
+                    FROM hospital_patient_recovery r JOIN patient_accounts a ON a.patient_id=r.patient_id
+                    JOIN patients p ON p.patient_id=a.patient_id JOIN hospitals h ON h.hospital_id=r.hospital_id
+                    WHERE r.code_digest=%s AND (p.short_id=%s OR p.patient_id=%s)
+                    AND r.hospital_id=ANY(%s::integer[]) AND p.hospital_id=r.hospital_id AND h.admin_status='Active'
+                    AND r.state='issued' AND r.approved_at IS NOT NULL AND r.expires_at>clock_timestamp()
+                    AND a.auth_version=r.account_version AND a.password_hash IS NOT NULL FOR UPDATE OF a""",
+                    (digest,identity,identity,allowed))
+                row=cur.fetchone()
+                if row:
+                    pid,version,rid,hid=row
+                    hashed=generate_password_hash(password)
+                    cur.execute("""UPDATE hospital_patient_recovery SET state='used',code_digest=NULL,used_at=clock_timestamp()
+                        WHERE request_id=%s AND state='issued' AND code_digest=%s
+                        AND account_version=%s AND expires_at>clock_timestamp()""",(rid,digest,version))
+                    if cur.rowcount==1:
+                        cur.execute("""UPDATE patient_accounts SET password_hash=%s,enrollment_hash=NULL,auth_version=auth_version+1
+                            WHERE patient_id=%s AND auth_version=%s""",(hashed,pid,version))
+                        if cur.rowcount!=1: raise RuntimeError('Recovery account changed')
+                        ledger_append(cur,'Hospital Assisted Patient Password Reset','patient',pid)
+                        ledger_append(cur,'Hospital Patient Recovery Completed','hospital',str(hid))
+                        session.clear()
+                        return render_template_string("""<h1>Password Reset Successful</h1>
+                            <p>Sign in with your existing Patient ID and new password. Previous sessions have been invalidated.</p>
+                            <a href="/patient-login">Patient Login</a>""")
+                error='Invalid or expired recovery details. Contact the registering hospital.'
+    return render_template_string("""<h1>Recover Password via Hospital</h1>
+        <p>Visit your registering hospital for identity verification and administrator-approved recovery.
+        Enter the one-time code provided privately by the hospital. No phone OTP is needed for this method.</p>
+        {% if error %}<div class="portal-error" role="alert">{{error}}</div>{% endif %}
+        <form method="post"><input type="hidden" name="csrf" value="{{token}}">
+        <label>Patient ID<input name="patient_id" maxlength="50" required autocomplete="username"></label>
+        <label>Recovery code<input name="code" maxlength="43" minlength="43" autocomplete="off" spellcheck="false" required></label>
+        <label>New password<input type="password" name="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+        <label>Confirm password<input type="password" name="confirm_password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+        <button>Reset Password</button></form>
+        <p><a href="/patient-forgot-password">Other recovery options</a> | <a href="/patient-login">Patient Login</a></p>""",
         token=token,error=error),(400 if error else 200)
 
 
@@ -1685,9 +2280,9 @@ def patient_login():
             return redirect(url_for('patient_dashboard'))
     return render_template_string("""<h1>Patient Login</h1><p class="intro">Access your records and manage hospital access requests.</p>
     {% if error %}<div class="portal-error" role="alert"><p>{{error}}</p></div>{% endif %}
-    <form method=post><input type=hidden name=csrf value='{{token}}'><label>Registered mobile number or Patient ID<input name=identity autocomplete=username required></label><label>Password<input type=password name=password autocomplete=current-password required></label><button>Login</button></form>
-    <p><a href='/patient-forgot-password'>Forgot Password?</a></p>
-    <p class="form-footer">First time? <a href='/patient-activate'>Activate Account</a></p><p>Forgot Patient ID? Log in using your registered mobile number.</p>""",token=token,error=error),(401 if error else 200)
+    <nav class="patient-auth-tabs" aria-label="Patient account"><a href="/patient-login" aria-current="page">Sign In</a><a href="/patient-signup">Sign Up</a><a href="/patient-forgot-password">Forgot Password</a></nav>
+    <form method=post><input type=hidden name=csrf value='{{token}}'><label>Registered mobile number or Patient ID<input name=identity autocomplete=username required></label><label>Password<input type=password name=password autocomplete=current-password required></label><button>Sign In</button></form>
+    <p class="form-footer">Already registered by a hospital but no password? <a href='/patient-activate'>Set up your account at that hospital</a>.</p><p>New signup? Sign in once your hospital approves it.</p>""",token=token,error=error),(401 if error else 200)
 
 
 @app.route('/patient-dashboard',methods=['GET','POST'])
@@ -1910,7 +2505,7 @@ def admin_dashboard():
         counts=cur.fetchone()
         cur.execute("SELECT hospital_id,hospital_name,email,city,created_at,admin_status FROM hospitals WHERE hospital_name ILIKE %s OR city ILIKE %s OR hospital_id::text=%s ORDER BY hospital_id",('%'+q+'%','%'+q+'%',q))
         rows=cur.fetchall()
-    return render_template_string("""<!doctype html><meta name=viewport content='width=device-width, initial-scale=1'><title>Hospital Management</title><style>body{font:16px system-ui;background:#f1f5f9;color:#142c46;margin:24px}main{max-width:1200px;margin:auto}table{border-collapse:collapse;background:white;width:100%}td,th{padding:12px;border-bottom:1px solid #ddd;text-align:left}button{padding:8px;background:#176b70;color:white;border:0;border-radius:5px}input{padding:8px}.stats{display:flex;gap:16px;flex-wrap:wrap}.stats p{background:white;padding:18px;border-radius:8px}</style><main><h1>Admin Dashboard — Registered Hospitals</h1><p><a href="{{ url_for('admin_global_audit') }}">Global Blockchain Audit Ledger &amp; Research Statistics</a></p><div class=stats><p>Total: {{counts[0]}}</p><p>Active: {{counts[1]}}</p><p>Pending: {{counts[2]}}</p><p>Inactive: {{counts[3]}}</p></div><form method=get><input name=q value="{{q}}" placeholder='Hospital name, city or ID'><button>Search</button> <a href='/admin-dashboard'>Show all</a></form><p>Research prototype. Approval is administrative, not clinical accreditation.</p><div style='overflow:auto'><table><tr><th>ID</th><th>Hospital</th><th>Email</th><th>City</th><th>Registered</th><th>Status</th><th>Action</th></tr>{% for r in rows %}<tr>{% for v in r %}<td>{{v}}</td>{% endfor %}<td><form method=post><input type=hidden name=csrf value="{{token}}"><input type=hidden name=hid value="{{r[0]}}">{% if r[5]=='Active' %}<button name=action value=Inactive>Deactivate</button>{% else %}<button name=action value=Active>Approve / Activate</button>{% endif %}</form></td></tr>{% else %}<tr><td colspan=7>No hospitals found</td></tr>{% endfor %}</table></div><p><a href='/'>Home</a></p><form method=post action='/admin-logout'><input type=hidden name=csrf value="{{token}}"><button>Logout</button></form></main>""",counts=counts,rows=rows,q=q,token=token)
+    return render_template_string("""<!doctype html><meta name=viewport content='width=device-width, initial-scale=1'><title>Hospital Management</title><style>body{font:16px system-ui;background:#f1f5f9;color:#142c46;margin:24px}main{max-width:1200px;margin:auto}table{border-collapse:collapse;background:white;width:100%}td,th{padding:12px;border-bottom:1px solid #ddd;text-align:left}button{padding:8px;background:#176b70;color:white;border:0;border-radius:5px}input{padding:8px}.stats{display:flex;gap:16px;flex-wrap:wrap}.stats p{background:white;padding:18px;border-radius:8px}</style><main><h1>Admin Dashboard — Registered Hospitals</h1><p><a href="{{ url_for('admin_global_audit') }}">Global Blockchain Audit Ledger &amp; Research Statistics</a> | <a href="/admin-patient-recovery">Patient Recovery Approvals</a></p><div class=stats><p>Total: {{counts[0]}}</p><p>Active: {{counts[1]}}</p><p>Pending: {{counts[2]}}</p><p>Inactive: {{counts[3]}}</p></div><form method=get><input name=q value="{{q}}" placeholder='Hospital name, city or ID'><button>Search</button> <a href='/admin-dashboard'>Show all</a></form><p>Research prototype. Approval is administrative, not clinical accreditation.</p><div style='overflow:auto'><table><tr><th>ID</th><th>Hospital</th><th>Email</th><th>City</th><th>Registered</th><th>Status</th><th>Action</th></tr>{% for r in rows %}<tr>{% for v in r %}<td>{{v}}</td>{% endfor %}<td><form method=post><input type=hidden name=csrf value="{{token}}"><input type=hidden name=hid value="{{r[0]}}">{% if r[5]=='Active' %}<button name=action value=Inactive>Deactivate</button>{% else %}<button name=action value=Active>Approve / Activate</button>{% endif %}</form></td></tr>{% else %}<tr><td colspan=7>No hospitals found</td></tr>{% endfor %}</table></div><p><a href='/'>Home</a></p><form method=post action='/admin-logout'><input type=hidden name=csrf value="{{token}}"><button>Logout</button></form></main>""",counts=counts,rows=rows,q=q,token=token)
 
 @app.route('/admin-logout',methods=['POST'])
 def admin_logout():
@@ -1965,14 +2560,19 @@ _PORTAL_THEMES = {
     'hospital_login': ('Hospital Login','hospital','Hospital portal','Manage patient registration, encrypted reports and authorized sharing.','/',False),
     'register_hospital': ('Hospital Registration','hospital','Hospital portal','Register your institution in the connected healthcare research system.','/',False),
     'patient_login': ('Patient Login','patient','Patient portal','Your medical records and hospital access decisions in one place.','/',False),
+    'patient_signup': ('Patient Sign Up','patient','Patient portal','Create a fictional patient account for hospital approval.','/patient-login',False),
+    'hospital_patient_signups': ('Patient Signup Requests','hospital','Hospital portal','Review pending fictional patient signup requests.','/hospital-dashboard',True),
     'admin_login': ('Administrator Login','admin','Administration','Review registered hospitals and monitor research audit activity.','/',False),
     'register_patient': ('Patient Registration','patient','Patient registration','Create a fictional research patient record and obtain a Patient ID.','/hospital-dashboard',False),
     'verify_registration_otp': ('Verify Mobile Number','patient','Mobile verification','Confirm the authorized test phone before creating the patient record.','/register-patient',False),
-    'patient_forgot_password': ('Forgot Password','patient','Patient portal','Recover access to your patient account using your verified mobile number.','/patient-login',False),
+    'patient_forgot_password': ('Forgot Password','patient','Patient portal','Choose a password recovery method.','/patient-login',False),
+    'hospital_patient_recovery': ('Patient Password Recovery','hospital','Hospital portal','Request approval for a patient account reset.','/hospital-dashboard',True),
+    'admin_patient_recovery': ('Patient Recovery Approvals','admin','Administration','Review hospital-assisted recovery requests.','/admin-dashboard',True),
+    'patient_hospital_recovery': ('Recover Password via Hospital','patient','Patient portal','Reset your password with an approved one-time recovery code.','/patient-login',False),
     'patient_verify_reset_otp': ('Verify Reset OTP','patient','Mobile verification','Verify the one-time recovery code.','/patient-forgot-password',False),
     'patient_reset_password': ('Reset Password','patient','Patient portal','Choose a new password after completing mobile verification.','/patient-login',False),
-    'patient_activate': ('Activate Patient Account','patient','Patient portal','Activate your account using the enrollment code from your hospital.','/',False),
-    'patient_enrollment': ('Enroll Patient Login','patient','Patient enrollment','Generate a one-time activation code for a registered patient.','/hospital-dashboard',False),
+    'patient_activate': ('Activate Patient Account','patient','Patient portal','Set up your password at the original registering hospital.','/',False),
+    'patient_enrollment': ('Enroll Patient Login','patient','Patient enrollment','Help a registered patient set their own initial password.','/hospital-dashboard',False),
     'patient_mobile': ('Add Mobile Number','patient','Patient portal','Add a mobile number to an existing demonstration account.','/patient-dashboard',False),
     'upload_report': ('Medical Report Upload','security','Medical records','Encrypt and store fictional medical reports.','/hospital-dashboard',False),
     'sharing': ('Inter-Hospital Sharing','hospital','Hospital connectivity','Request access and review patient-controlled sharing decisions.','/hospital-dashboard',True),
@@ -1988,6 +2588,7 @@ _PORTAL_THEMES = {
 }
 
 _PORTAL_CSS = r'''
+.patient-auth-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 18px}.patient-auth-tabs a{display:inline-flex;align-items:center;justify-content:center;flex:1 1 auto;min-height:42px;padding:9px 12px;border:1px solid #c5d9df;border-radius:8px;text-decoration:none;background:#f5fafb;color:#075c60;font-weight:650}.patient-auth-tabs a[aria-current=page]{background:#086f72;color:white;border-color:#086f72}.patient-auth-tabs a:hover{outline:2px solid #86b8bb}
 :root{color-scheme:light;--ink:#173047;--muted:#566b7d;--line:#d6e2ea;--surface:#fff;--accent:#086f72;--accent-dark:#075c60;--ring:#0b8e97}
 *{box-sizing:border-box}body{margin:0;background:#edf3f6;color:var(--ink);font:15.5px/1.55 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:var(--accent-dark);font-weight:650;text-underline-offset:3px}a:hover{color:#093a42}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--ring);outline-offset:3px}.portal-top{min-height:72px;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:14px clamp(18px,5vw,76px);background:#fff;border-bottom:1px solid var(--line)}.portal-brand{display:flex;align-items:center;gap:12px;text-decoration:none;color:var(--ink);font-weight:750;line-height:1.2;font-size:16px}.brand-mark{height:38px;width:38px;display:grid;place-items:center;border-radius:10px;background:#08777c;color:white;font-size:27px;font-weight:400;flex:none}.portal-nav{white-space:nowrap;font-size:14px}.portal-layout{max-width:1380px;margin:32px auto;min-height:calc(100vh - 156px);display:grid;grid-template-columns:minmax(290px,43%) minmax(0,1fr);gap:0;box-shadow:0 15px 54px #18394c16;background:white;border-radius:22px;overflow:hidden;width:calc(100% - 64px)}.portal-visual{min-height:550px;position:relative;isolation:isolate;display:flex;align-items:flex-end;padding:clamp(24px,4vw,52px);overflow:hidden;color:white;background:#153e54}.portal-visual::before{content:"";position:absolute;inset:0;z-index:-2;background-image:url('/portal-visual');background-size:200% 200%;background-repeat:no-repeat;background-position:0 0}.portal-visual::after{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(180deg,rgba(7,27,46,.10) 0%,rgba(6,39,57,.28) 38%,rgba(6,27,43,.96) 100%)}.patient .portal-visual::before{background-position:100% 0}.admin .portal-visual::before{background-position:0 100%}.security .portal-visual::before{background-position:100% 100%}.patient{--accent:#167a72;--accent-dark:#12675f;--ring:#168d83}.admin{--accent:#244e82;--accent-dark:#183b67;--ring:#2c6da0}.security{--accent:#235b82;--accent-dark:#164568;--ring:#2979aa}.visual-text{max-width:400px}.visual-text h2{font-size:clamp(27px,3.4vw,44px);line-height:1.07;letter-spacing:-.8px;margin:0 0 14px;font-weight:750}.visual-text p{margin:0;font-size:17px;color:#e0f0f4;max-width:32ch}.portal-main{display:flex;align-items:center;justify-content:center;padding:clamp(26px,5vw,68px);min-width:0}.form-panel{width:100%;max-width:460px;overflow-wrap:anywhere}.form-panel h1{font-size:clamp(27px,3vw,36px);line-height:1.13;letter-spacing:-.7px;margin:0 0 12px;font-weight:760}.form-panel h2{font-size:21px;line-height:1.3;letter-spacing:-.2px;margin:26px 0 12px}.form-panel p{margin:12px 0}.intro,.form-panel h1+p{color:var(--muted);margin-bottom:24px}.form-panel form{display:grid;gap:16px;margin:22px 0;min-width:0}.form-panel label{display:block;font-size:14px;font-weight:650;color:var(--ink);min-width:0}.form-panel label small{display:block;font-size:12.5px;color:var(--muted);font-weight:400;margin-top:5px}.form-panel input:not([type=hidden]):not([type=checkbox]):not([type=radio]),.form-panel select,.form-panel textarea{width:100%;max-width:100%;min-width:0;display:block;border:1px solid #b9cbd6;border-radius:9px;background:#fff;color:var(--ink);font:inherit;padding:12px 13px;min-height:47px;margin-top:7px}.form-panel input:focus,.form-panel select:focus{border-color:var(--ring)}.form-panel input[type=checkbox],.form-panel input[type=radio]{accent-color:var(--accent);width:17px;height:17px;vertical-align:middle;margin:0 7px 0 0}.form-panel input[type=file]{background:#f3f7fa!important;padding:14px 12px!important;border:1px dashed #9eb9c8!important}.form-panel input[type=file]::file-selector-button{background:#e3eff2;border:0;color:var(--ink);border-radius:6px;padding:8px 10px;margin-right:10px;font-weight:650;cursor:pointer}.form-panel button{border:0;background:var(--accent);border-radius:9px;padding:13px 18px;color:white;font:inherit;font-weight:700;cursor:pointer;min-height:46px;transition:background .15s}.form-panel button:hover{background:var(--accent-dark)}.form-panel button[value=Rejected],.form-panel button[value=Revoked],.form-panel button[value=Inactive]{background:#8c3437}.form-panel form>button:only-of-type{width:100%}.form-panel form>p{margin:0}.form-panel .field-grid{display:grid;gap:16px}.field-pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}.form-panel .otp-input{letter-spacing:6px;font-size:22px!important;font-weight:700;text-align:center}.form-panel .form-footer{border-top:1px solid var(--line);padding-top:18px;margin-top:24px;font-size:14px}.form-panel pre{white-space:pre-wrap;background:#f1f5f9;border-radius:10px;padding:16px;overflow-wrap:anywhere}.form-panel table{width:100%;border-collapse:collapse;border:1px solid var(--line);font-size:14px;display:block;overflow-x:auto}.form-panel th,.form-panel td{border:0;border-bottom:1px solid var(--line);padding:11px 13px;text-align:left;vertical-align:top}.form-panel th{background:#e8f0f5;white-space:nowrap}.form-panel .research-note{margin:28px 0 0;padding:12px 14px;background:#f1f6f7;border-left:3px solid var(--accent);font-size:12.5px;color:var(--muted)}.portal-layout.wide{grid-template-columns:minmax(230px,30%) minmax(0,1fr)}.wide .portal-main{align-items:flex-start;padding:40px clamp(25px,4vw,54px)}.wide .form-panel{max-width:none}.wide .portal-visual{min-height:500px}.wide .form-panel form{max-width:630px}.portal-error{border-left:4px solid #a33c42;background:#fff4f2;padding:16px;color:#783137;border-radius:6px}.portal-error p{margin:0}.back-link{display:inline-block;margin-top:16px}.form-panel #args label{margin-bottom:10px}.form-panel #args br{display:none}.form-panel [hidden]{display:none!important}
 @supports (width: 1cqw){.portal-visual{container-type:size}.portal-visual::before{inset:auto;left:50%;top:50%;width:max(100cqw,100cqh);height:max(100cqw,100cqh);transform:translate(-50%,-50%)}}
@@ -2000,7 +2601,9 @@ _HOSPITAL_NAV_GROUPS = (
     ('Patient Management',(
         ('register_patient','Register Patient','/register-patient',('verify_registration_otp',)),
         ('view_patients','View Patients','/view-patients',('patient_id_message_review',)),
+        ('hospital_patient_signups','Patient Signup Requests','/hospital-patient-signups',()),
         ('patient_enrollment','Enroll Patient Login','/patient-enrollment',()),
+        ('hospital_patient_recovery','Patient Password Recovery','/hospital-patient-recovery',()),
     )),
     ('Medical Reports',(
         ('upload_report','Upload Report','/upload-report',()),
